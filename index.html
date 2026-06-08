@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>P2P 在线聊天室</title>
+    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, sans-serif; background: #f5f5f5; height: 100vh; display: flex; flex-direction: column; }
+        
+        /* 登录/加入界面 */
+        #auth-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; z-index: 100; backdrop-filter: blur(4px); }
+        #auth-box { background: white; padding: 30px; border-radius: 16px; width: 360px; text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,0.2); }
+        #auth-box h2 { margin-bottom: 20px; color: #333; }
+        .auth-group { margin-bottom: 15px; text-align: left; }
+        .auth-group label { display: block; font-size: 13px; color: #666; margin-bottom: 6px; }
+        .auth-group input { width: 100%; padding: 12px; border: 1px solid #ddd; border-radius: 10px; font-size: 15px; outline: none; transition: border 0.2s; }
+        .auth-group input:focus { border-color: #007aff; }
+        .btn-row { display: flex; gap: 10px; margin-top: 20px; }
+        .btn { flex: 1; padding: 12px; border: none; border-radius: 10px; font-size: 15px; cursor: pointer; transition: opacity 0.2s; }
+        .btn:hover { opacity: 0.85; }
+        .btn-primary { background: #007aff; color: white; }
+        .btn-secondary { background: #e8e8ed; color: #333; }
+        #room-id-display { margin-top: 15px; padding: 10px; background: #f0f7ff; border-radius: 8px; font-size: 13px; color: #007aff; word-break: break-all; display: none; }
+        #copy-btn { background: none; border: none; color: #007aff; cursor: pointer; font-size: 13px; margin-left: 8px; text-decoration: underline; }
+
+        /* 聊天界面 */
+        #chat-header { background: white; padding: 15px 20px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; max-width: 800px; margin: 0 auto; width: 100%; }
+        #chat-header .status { font-size: 13px; color: #999; }
+        #chat-header .status.online { color: #34c759; }
+        #chat-container { flex: 1; overflow-y: auto; padding: 20px; max-width: 800px; margin: 0 auto; width: 100%; }
+        .message { margin-bottom: 12px; padding: 10px 14px; border-radius: 18px; max-width: 70%; word-wrap: break-word; animation: fadeIn 0.2s ease; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+        .message.self { background: #007aff; color: white; margin-left: auto; border-bottom-right-radius: 4px; }
+        .message.other { background: white; border-bottom-left-radius: 4px; box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+        .message.system { background: transparent; color: #999; font-size: 13px; text-align: center; max-width: 100%; margin: 16px 0; padding: 0; }
+        .message .name { font-size: 12px; opacity: 0.7; margin-bottom: 4px; }
+        #input-area { display: flex; gap: 10px; padding: 15px; background: white; border-top: 1px solid #eee; max-width: 800px; margin: 0 auto; width: 100%; }
+        #msg-input { flex: 1; padding: 12px 16px; border: 1px solid #ddd; border-radius: 24px; outline: none; font-size: 16px; }
+        #msg-input:focus { border-color: #007aff; }
+        #send-btn { padding: 12px 24px; background: #007aff; color: white; border: none; border-radius: 24px; cursor: pointer; font-size: 16px; }
+        #send-btn:disabled { background: #ccc; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+    <!-- 认证界面 -->
+    <div id="auth-overlay">
+        <div id="auth-box">
+            <h2>🔗 P2P 聊天室</h2>
+            <div class="auth-group">
+                <label>你的昵称</label>
+                <input type="text" id="nickname" placeholder="输入昵称" maxlength="12">
+            </div>
+            <div class="auth-group">
+                <label>房间 ID（留空则创建新房间）</label>
+                <input type="text" id="join-room-id" placeholder="粘贴房主分享的 ID">
+            </div>
+            <div class="btn-row">
+                <button class="btn btn-secondary" onclick="createRoom()">创建房间</button>
+                <button class="btn btn-primary" onclick="joinRoom()">加入房间</button>
+            </div>
+            <div id="room-id-display">
+                房间 ID：<span id="room-id-text"></span>
+                <button id="copy-btn" onclick="copyRoomId()">复制</button>
+                <p style="margin-top:8px;font-size:12px;color:#999;">将此 ID 分享给好友即可加入</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- 聊天界面 -->
+    <div id="chat-header" style="display:none;">
+        <span id="header-title">P2P 聊天室</span>
+        <span class="status" id="conn-status">未连接</span>
+    </div>
+    <div id="chat-container" style="display:none;"></div>
+    <div id="input-area" style="display:none;">
+        <input type="text" id="msg-input" placeholder="输入消息..." disabled>
+        <button id="send-btn" onclick="sendMessage()" disabled>发送</button>
+    </div>
+
+<script>
+    let peer = null;
+    let connections = []; // 房主维护所有连接；访客只维护与房主的连接
+    let isHost = false;
+    let myNickname = '';
+    let hostConn = null; // 访客专用：指向房主的连接
+
+    function getNickname() {
+        const name = document.getElementById('nickname').value.trim();
+        if (!name) { alert('请输入昵称'); return null; }
+        return name;
+    }
+
+    // ========== 创建房间（成为房主）==========
+    function createRoom() {
+        myNickname = getNickname();
+        if (!myNickname) return;
+        
+        const customId = 'chat-' + Math.random().toString(36).substr(2, 8);
+        initPeer(customId, true);
+    }
+
+    // ========== 加入房间（成为访客）==========
+    function joinRoom() {
+        myNickname = getNickname();
+        if (!myNickname) return;
+        const roomId = document.getElementById('join-room-id').value.trim();
+        if (!roomId) { alert('请输入房间 ID'); return; }
+        initPeer(null, false, roomId);
+    }
+
+    // ========== 初始化 Peer ==========
+    function initPeer(id, asHost, targetHostId) {
+        isHost = asHost;
+        const statusEl = document.getElementById('conn-status');
+        
+        peer = new Peer(id, { debug: 1 });
+
+        peer.on('open', (peerId) => {
+            if (isHost) {
+                // 房主：显示房间 ID
+                document.getElementById('room-id-display').style.display = 'block';
+                document.getElementById('room-id-text').textContent = peerId;
+                enterChatUI();
+                addSystemMessage(`房间已创建，等待他人加入...`);
+                statusEl.textContent = '你是房主 · 在线';
+                statusEl.classList.add('online');
+            } else {
+                // 访客：主动连接房主
+                connectToHost(targetHostId);
+            }
+        });
+
+        peer.on('connection', (conn) => {
+            if (isHost) {
+                // 房主接收新访客连接
+                setupHostConnection(conn);
+            }
+        });
+
+        peer.on('error', (err) => {
+            console.error(err);
+            if (err.type === 'unavailable-id') {
+                alert('房间 ID 已被占用，请重试');
+            } else if (err.type === 'peer-unavailable') {
+                alert('找不到该房间，请检查 ID 是否正确或房主是否在线');
+            } else {
+                alert('连接错误: ' + err.type);
+            }
+        });
+
+        peer.on('disconnected', () => {
+            statusEl.textContent = '已断开';
+            statusEl.classList.remove('online');
+            addSystemMessage('⚠️ 与信令服务器断开连接');
+        });
+    }
+
+    // ========== 房主：处理新连接 ==========
+    function setupHostConnection(conn) {
+        connections.push(conn);
+        conn.on('open', () => {
+            addSystemMessage(`${conn.metadata?.nickname || '匿名'} 加入了房间`);
+            // 通知所有人有新成员
+            broadcast({ type: 'system', text: `${conn.metadata?.nickname || '匿名'} 加入了房间` }, conn);
+        });
+        conn.on('data', (data) => {
+            if (data.type === 'message') {
+                // 房主收到访客消息 → 广播给所有人（包括发送者）
+                broadcast({ type: 'message', name: data.name, text: data.text });
+            }
+        });
+        conn.on('close', () => {
+            connections = connections.filter(c => c !== conn);
+            const name = conn.metadata?.nickname || '匿名';
+            addSystemMessage(`${name} 离开了房间`);
+            broadcast({ type: 'system', text: `${name} 离开了房间` });
+        });
+    }
+
+    // ========== 房主：广播消息 ==========
+    function broadcast(data, excludeConn) {
+        connections.forEach(conn => {
+            if (conn !== excludeConn && conn.open) {
+                conn.send(data);
+            }
+        });
+        // 房主自己也显示
+        if (data.type === 'message') {
+            appendMessage(data.name, data.text);
+        } else if (data.type === 'system') {
+            addSystemMessage(data.text);
+        }
+    }
+
+    // ========== 访客：连接房主 ==========
+    function connectToHost(hostId) {
+        const statusEl = document.getElementById('conn-status');
+        statusEl.textContent = '正在连接...';
+        
+        hostConn = peer.connect(hostId, { metadata: { nickname: myNickname } });
+        
+        hostConn.on('open', () => {
+            enterChatUI();
+            statusEl.textContent = '已连接到房主 · 在线';
+            statusEl.classList.add('online');
+            addSystemMessage('已成功加入房间');
+        });
+
+        hostConn.on('data', (data) => {
+            if (data.type === 'message') {
+                appendMessage(data.name, data.text);
+            } else if (data.type === 'system') {
+                addSystemMessage(data.text);
+            }
+        });
+
+        hostConn.on('close', () => {
+            statusEl.textContent = '房主已离线';
+            statusEl.classList.remove('online');
+            addSystemMessage('⚠️ 房主已离开，房间已解散');
+            document.getElementById('msg-input').disabled = true;
+            document.getElementById('send-btn').disabled = true;
+        });
+    }
+
+    // ========== 发送消息 ==========
+    function sendMessage() {
+        const input = document.getElementById('msg-input');
+        const text = input.value.trim();
+        if (!text) return;
+
+        const msgData = { type: 'message', name: myNickname, text };
+
+        if (isHost) {
+            // 房主直接广播
+            broadcast(msgData);
+        } else {
+            // 访客发给房主
+            if (hostConn && hostConn.open) {
+                hostConn.send(msgData);
+                // 访客自己先显示
+                appendMessage(myNickname, text);
+            } else {
+                addSystemMessage('⚠️ 无法发送：与房主的连接已断开');
+            }
+        }
+        input.value = '';
+    }
+
+    // ========== UI 工具函数 ==========
+    function enterChatUI() {
+        document.getElementById('auth-overlay').style.display = 'none';
+        document.getElementById('chat-header').style.display = 'flex';
+        document.getElementById('chat-container').style.display = 'block';
+        document.getElementById('input-area').style.display = 'flex';
+        document.getElementById('msg-input').disabled = false;
+        document.getElementById('send-btn').disabled = false;
+        document.getElementById('msg-input').focus();
+    }
+
+    function appendMessage(name, text) {
+        const container = document.getElementById('chat-container');
+        const div = document.createElement('div');
+        const isSelf = name === myNickname;
+        div.className = `message ${isSelf ? 'self' : 'other'}`;
+        div.innerHTML = `<div class="name">${escapeHtml(name)}</div><div>${escapeHtml(text)}</div>`;
+        container.appendChild(div);
+        container.scrollTop = container.scrollHeight;
+    }
+
+    function addSystemMessage(text) {
+        const container = document.getElementById('chat-container');
+        const div = document.createElement('div');
+        div.className = 'message system';
+        div.textContent = text;
+        container.appendChild(div);
+        container.scrollTop = container.scrollHeight;
+    }
+
+    function copyRoomId() {
+        const id = document.getElementById('room-id-text').textContent;
+        navigator.clipboard.writeText(id).then(() => {
+            const btn = document.getElementById('copy-btn');
+            btn.textContent = '已复制 ✓';
+            setTimeout(() => btn.textContent = '复制', 2000);
+        });
+    }
+
+    function escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+
+    document.getElementById('msg-input').addEventListener('keydown', e => {
+        if (e.key === 'Enter') sendMessage();
+    });
+</script>
+</body>
+</html>
